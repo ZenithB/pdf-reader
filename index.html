@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PDF Reader</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font: 15px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    margin: 0; padding: 24px; max-width: 880px; margin-inline: auto;
+  }
+  h1 { margin: 0 0 16px; font-size: 22px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 16px; }
+  .controls > * { min-height: 36px; }
+  select, button, input[type=file] { font: inherit; padding: 6px 10px; border-radius: 6px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  label { display: inline-flex; align-items: center; gap: 6px; }
+  .row { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .slider { display: inline-flex; align-items: center; gap: 6px; }
+  .slider input { width: 120px; }
+  #status { font-size: 13px; opacity: .75; margin-left: auto; }
+  #text {
+    white-space: pre-wrap; border: 1px solid #8884; border-radius: 8px;
+    padding: 14px; min-height: 220px; max-height: 60vh; overflow: auto;
+    background: #0001; scroll-behavior: smooth;
+  }
+  .hl { background: #ffd54a; color: #000; border-radius: 2px; }
+  .bm-mark { background: #74c0fc55; border-bottom: 2px solid #1c7ed6; cursor: pointer; }
+  #bookmarks { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+  .bm-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: #1c7ed622; border: 1px solid #1c7ed666; border-radius: 999px;
+    padding: 4px 10px; font-size: 13px; cursor: pointer;
+  }
+  .bm-chip button {
+    border: 0; background: transparent; padding: 0 2px; cursor: pointer;
+    font-size: 14px; line-height: 1; color: inherit; opacity: .6;
+  }
+  .bm-chip button:hover { opacity: 1; }
+  @media (prefers-color-scheme: dark) {
+    #text { background: #fff1; }
+    .hl { background: #ffb300; }
+  }
+</style>
+</head>
+<body>
+  <h1>PDF Reader</h1>
+
+  <div class="controls">
+    <input id="file" type="file" accept="application/pdf,.pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" />
+    <label>Voice:
+      <select id="voice"></select>
+    </label>
+    <label><input id="ukau" type="checkbox" checked /> UK/AU only</label>
+  </div>
+
+  <div class="controls">
+    <button id="play">Play</button>
+    <button id="pause">Pause</button>
+    <button id="resume">Resume</button>
+    <button id="stop">Stop</button>
+    <span class="slider">Rate <input id="rate" type="range" min=".5" max="2" step=".1" value="1" /><span id="rateVal">1.0</span></span>
+    <span class="slider">Pitch <input id="pitch" type="range" min="0" max="2" step=".1" value="1" /><span id="pitchVal">1.0</span></span>
+    <button id="addBm" title="Bookmark current position">★ Bookmark</button>
+    <span id="status">No document loaded.</span>
+  </div>
+
+  <div id="bookmarks"></div>
+
+  <div id="text" contenteditable="false" aria-live="polite"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.min.mjs" type="module"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.8.0/mammoth.browser.min.js"></script>
+<script type="module">
+  import * as pdfjsLib from "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.min.mjs";
+  pdfjsLib.GlobalWorkerOptions.workerSrc =
+    "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/4.7.76/pdf.worker.min.mjs";
+
+  const $ = (id) => document.getElementById(id);
+  const fileEl = $("file"), voiceEl = $("voice"), ukauEl = $("ukau");
+  const playBtn = $("play"), pauseBtn = $("pause"), resumeBtn = $("resume"), stopBtn = $("stop");
+  const rateEl = $("rate"), pitchEl = $("pitch"), rateVal = $("rateVal"), pitchVal = $("pitchVal");
+  const textEl = $("text"), statusEl = $("status");
+  const addBmBtn = $("addBm"), bookmarksEl = $("bookmarks");
+
+  let voices = [];           // [{ShortName, FriendlyName, Locale, Gender}]
+  let docText = "";
+  let chunks = [];           // [{text, start, end}]
+  let chunkIdx = 0;
+  let docKey = null;
+  let bookmarks = [];
+
+  // Audio playback state
+  const audio = new Audio();
+  let playToken = 0;         // increments to cancel in-flight requests
+  let prefetchUrl = null;    // blob URL of the next chunk's audio
+  let prefetchIdx = -1;
+  let stopped = true;
+
+  function setStatus(s) { statusEl.textContent = s; }
+
+  // ---------- Voices ----------
+  function isUkAu(v) {
+    const loc = (v.Locale || "").toLowerCase();
+    return loc === "en-gb" || loc === "en-au";
+  }
+  function prettyName(v) {
+    // FriendlyName looks like "Microsoft Sonia Online (Natural) - English (United Kingdom)"
+    const m = /Microsoft\s+([^\s]+)/.exec(v.FriendlyName || "");
+    const name = m ? m[1] : v.ShortName;
+    return `${name} — ${v.Locale}${v.Gender ? " (" + v.Gender + ")" : ""}`;
+  }
+  async function loadVoices() {
+    setStatus("Loading Edge voices…");
+    try {
+      const r = await fetch("/api/voices");
+      voices = await r.json();
+    } catch (e) {
+      setStatus("Could not load voices — is the server running? (npm start)");
+      return;
+    }
+    const filter = ukauEl.checked ? voices.filter(isUkAu) : voices;
+    const list = (filter.length ? filter : voices).slice().sort((a, b) => {
+      if (a.Locale !== b.Locale) return a.Locale.localeCompare(b.Locale);
+      return (a.FriendlyName || "").localeCompare(b.FriendlyName || "");
+    });
+    voiceEl.innerHTML = "";
+    for (const v of list) {
+      const opt = document.createElement("option");
+      opt.value = v.ShortName;
+      opt.textContent = prettyName(v);
+      voiceEl.appendChild(opt);
+    }
+    // Sensible UK default
+    const sonia = list.find(v => v.ShortName === "en-GB-SoniaNeural");
+    if (sonia) voiceEl.value = sonia.ShortName;
+    setStatus(`${list.length} voices available.`);
+  }
+  loadVoices();
+  ukauEl.addEventListener("change", loadVoices);
+
+  // ---------- PDF -> text ----------
+  async function extractPdfText(file) {
+    setStatus("Reading PDF…");
+    const buf = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+    let out = "";
+    for (let p = 1; p <= pdf.numPages; p++) {
+      const page = await pdf.getPage(p);
+      const content = await page.getTextContent();
+      let lastY = null, line = "";
+      const lines = [];
+      for (const item of content.items) {
+        const y = item.transform ? item.transform[5] : null;
+        if (lastY !== null && y !== null && Math.abs(y - lastY) > 2) {
+          lines.push(line.trimEnd()); line = "";
+        }
+        line += item.str + (item.hasEOL ? "\n" : " ");
+        lastY = y;
+      }
+      if (line.trim()) lines.push(line.trimEnd());
+      out += lines.join("\n") + "\n\n";
+      setStatus(`Reading PDF… page ${p}/${pdf.numPages}`);
+    }
+    return out.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  async function extractDocxText(file) {
+    setStatus("Reading DOCX…");
+    const buf = await file.arrayBuffer();
+    const result = await window.mammoth.extractRawText({ arrayBuffer: buf });
+    return (result.value || "").replace(/\r\n?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
+  function isDocx(file) {
+    const n = (file.name || "").toLowerCase();
+    return n.endsWith(".docx")
+      || file.type === "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  }
+
+  function chunkText(text) {
+    const parts = [];
+    const re = /[^.!?\n]+[.!?]+(\s|$)|[^.!?\n]+(\n|$)/g;
+    let m, last = 0;
+    while ((m = re.exec(text)) !== null) {
+      const seg = m[0];
+      const start = m.index;
+      const end = start + seg.length;
+      const trimmed = seg.trim();
+      if (trimmed) parts.push({ text: trimmed, start, end });
+      last = end;
+    }
+    if (!parts.length && text.trim()) parts.push({ text: text.trim(), start: 0, end: text.length });
+    return parts;
+  }
+
+  function renderText() {
+    renderWithMarks(null);
+  }
+
+  // ---------- Bookmarks ----------
+  function bmStorageKey(k) { return "pdfreader.bm." + k; }
+  function loadBookmarks() {
+    if (!docKey) { bookmarks = []; return; }
+    try { bookmarks = JSON.parse(localStorage.getItem(bmStorageKey(docKey)) || "[]"); }
+    catch { bookmarks = []; }
+  }
+  function saveBookmarks() {
+    if (!docKey) return;
+    localStorage.setItem(bmStorageKey(docKey), JSON.stringify(bookmarks));
+  }
+  function renderBookmarks() {
+    bookmarksEl.innerHTML = "";
+    if (!bookmarks.length) {
+      bookmarksEl.innerHTML = '<span style="font-size:13px;opacity:.6">No bookmarks yet — press ★ Bookmark to save the current sentence.</span>';
+      return;
+    }
+    for (const b of [...bookmarks].sort((a, c) => a.idx - c.idx)) {
+      const chip = document.createElement("span");
+      chip.className = "bm-chip";
+      chip.title = "Jump and read from this bookmark";
+      const label = document.createElement("span");
+      label.textContent = "★ " + b.label;
+      label.addEventListener("click", () => speakFrom(b.idx));
+      const del = document.createElement("button");
+      del.textContent = "×";
+      del.title = "Remove bookmark";
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        bookmarks = bookmarks.filter(x => x.id !== b.id);
+        saveBookmarks(); renderBookmarks(); renderText();
+      });
+      chip.append(label, del);
+      bookmarksEl.append(chip);
+    }
+  }
+  function addBookmark() {
+    if (!chunks.length) { setStatus("Load a PDF first."); return; }
+    const i = Math.min(chunkIdx, chunks.length - 1);
+    if (bookmarks.some(b => b.idx === i)) { setStatus("Already bookmarked."); return; }
+    const snippet = chunks[i].text.replace(/\s+/g, " ").slice(0, 60);
+    bookmarks.push({ id: Date.now() + ":" + i, idx: i, label: snippet + (chunks[i].text.length > 60 ? "…" : "") });
+    saveBookmarks(); renderBookmarks(); renderText();
+    setStatus("Bookmark added.");
+  }
+  addBmBtn.addEventListener("click", addBookmark);
+
+  function renderWithMarks(activeChunk) {
+    // Build a list of ranges to mark: bookmarks (always) + active chunk (if any).
+    const ranges = [];
+    for (const b of bookmarks) {
+      const c = chunks[b.idx]; if (!c) continue;
+      ranges.push({ start: c.start, end: c.end, kind: "bm", bmId: b.id });
+    }
+    if (activeChunk) ranges.push({ start: activeChunk.start, end: activeChunk.end, kind: "hl" });
+    ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+
+    textEl.innerHTML = "";
+    let activeSpan = null;
+    let cursor = 0;
+    for (const r of ranges) {
+      if (r.start < cursor) continue; // skip overlaps for simplicity
+      if (r.start > cursor) textEl.append(document.createTextNode(docText.slice(cursor, r.start)));
+      const span = document.createElement("span");
+      span.className = r.kind === "hl" ? "hl" : "bm-mark";
+      span.textContent = docText.slice(r.start, r.end);
+      if (r.kind === "bm") {
+        span.dataset.bmId = r.bmId;
+        span.title = "Bookmark — click to read from here";
+      }
+      if (r.kind === "hl") activeSpan = span;
+      textEl.append(span);
+      cursor = r.end;
+    }
+    if (cursor < docText.length) textEl.append(document.createTextNode(docText.slice(cursor)));
+    return activeSpan;
+  }
+
+  function highlight(chunk) {
+    const span = renderWithMarks(chunk);
+    if (span) {
+      const target = span.offsetTop - textEl.offsetTop - textEl.clientHeight / 2 + span.offsetHeight / 2;
+      textEl.scrollTo({ top: Math.max(0, target), behavior: "smooth" });
+    }
+  }
+
+  fileEl.addEventListener("change", async () => {
+    const f = fileEl.files?.[0]; if (!f) return;
+    stopPlayback();
+    try {
+      docText = isDocx(f) ? await extractDocxText(f) : await extractPdfText(f);
+      chunks = chunkText(docText);
+      chunkIdx = 0;
+      docKey = `${f.name}:${f.size}`;
+      loadBookmarks();
+      renderBookmarks();
+      renderText();
+      setStatus(`Loaded ${f.name} — ${chunks.length} segments, ${bookmarks.length} bookmarks.`);
+    } catch (e) {
+      console.error(e);
+      setStatus("Failed to read PDF: " + e.message);
+    }
+  });
+
+  // ---------- Playback (Microsoft Edge TTS via /api/tts) ----------
+  function rateString() {
+    // Slider 0.5..2.0  ->  "-50%".."+100%"
+    const r = parseFloat(rateEl.value);
+    const pct = Math.round((r - 1) * 100);
+    return (pct >= 0 ? "+" : "") + pct + "%";
+  }
+  function pitchString() {
+    // Slider 0..2 (1 = neutral) -> "-50Hz".."+50Hz"
+    const p = parseFloat(pitchEl.value);
+    const hz = Math.round((p - 1) * 50);
+    return (hz >= 0 ? "+" : "") + hz + "Hz";
+  }
+
+  async function fetchAudio(text, signal) {
+    const r = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        voice: voiceEl.value,
+        text,
+        rate: rateString(),
+        pitch: pitchString(),
+      }),
+      signal,
+    });
+    if (!r.ok) throw new Error("TTS failed: " + r.status);
+    const buf = await r.arrayBuffer();
+    return URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+  }
+
+  function stopPlayback() {
+    stopped = true;
+    playToken++;
+    audio.pause();
+    audio.removeAttribute("src");
+    if (prefetchUrl) { URL.revokeObjectURL(prefetchUrl); prefetchUrl = null; prefetchIdx = -1; }
+  }
+
+  let abortCtrl = null;
+  async function speakFrom(i) {
+    if (!chunks.length) { setStatus("Load a PDF first."); return; }
+    if (!voiceEl.value) { setStatus("Pick a voice first."); return; }
+    stopPlayback();
+    stopped = false;
+    chunkIdx = Math.max(0, Math.min(i, chunks.length - 1));
+    const myToken = ++playToken;
+
+    while (!stopped && myToken === playToken && chunkIdx < chunks.length) {
+      const c = chunks[chunkIdx];
+      highlight(c);
+      setStatus(`Fetching ${chunkIdx + 1}/${chunks.length}…`);
+
+      let url;
+      try {
+        if (prefetchIdx === chunkIdx && prefetchUrl) {
+          url = prefetchUrl; prefetchUrl = null; prefetchIdx = -1;
+        } else {
+          abortCtrl = new AbortController();
+          url = await fetchAudio(c.text, abortCtrl.signal);
+        }
+      } catch (e) {
+        if (myToken !== playToken) return;
+        setStatus("TTS error: " + e.message);
+        return;
+      }
+      if (myToken !== playToken) { URL.revokeObjectURL(url); return; }
+
+      audio.src = url;
+      setStatus(`Speaking ${chunkIdx + 1}/${chunks.length}`);
+      const playPromise = new Promise((resolve, reject) => {
+        audio.onended = resolve;
+        audio.onerror = () => reject(new Error("audio error"));
+      });
+      try { await audio.play(); } catch (e) { /* user paused */ }
+
+      // Prefetch the next chunk in parallel with playback
+      const nextIdx = chunkIdx + 1;
+      if (nextIdx < chunks.length && myToken === playToken) {
+        abortCtrl = new AbortController();
+        fetchAudio(chunks[nextIdx].text, abortCtrl.signal)
+          .then(u => { if (myToken === playToken) { prefetchUrl = u; prefetchIdx = nextIdx; } else URL.revokeObjectURL(u); })
+          .catch(() => {});
+      }
+
+      try { await playPromise; } catch {}
+      URL.revokeObjectURL(url);
+      if (myToken !== playToken || stopped) return;
+      chunkIdx++;
+    }
+    if (myToken === playToken && !stopped) { setStatus("Done."); highlight(null); }
+  }
+
+  playBtn.addEventListener("click", () => speakFrom(chunkIdx || 0));
+  pauseBtn.addEventListener("click", () => audio.pause());
+  resumeBtn.addEventListener("click", () => { if (audio.src) audio.play().catch(()=>{}); });
+  stopBtn.addEventListener("click", () => { stopPlayback(); chunkIdx = 0; highlight(null); setStatus("Stopped."); });
+
+  rateEl.addEventListener("input", () => rateVal.textContent = parseFloat(rateEl.value).toFixed(1));
+  pitchEl.addEventListener("input", () => pitchVal.textContent = parseFloat(pitchEl.value).toFixed(1));
+
+  // Click a word in the text to start reading from there
+  textEl.addEventListener("click", (e) => {
+    if (!chunks.length) return;
+    const sel = window.getSelection();
+    if (!sel || !sel.focusNode) return;
+    let offset = 0;
+    const walker = document.createTreeWalker(textEl, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node === sel.focusNode) { offset += sel.focusOffset; break; }
+      offset += node.nodeValue.length;
+    }
+    const idx = chunks.findIndex(c => offset >= c.start && offset <= c.end);
+    if (idx >= 0) speakFrom(idx);
+  });
+</script>
+</body>
+</html>
